@@ -1,0 +1,9 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"   # 只绑回环；远程访问走 SSH 隧道或反向代理
+    env_file: .env              # 上游 Key 与网关 Key 只放这里，绝不进仓库
+    volumes:
+      - ./data:/data            # SQLite 计量库
+    restart: unless-stopped
