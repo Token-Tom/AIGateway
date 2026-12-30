@@ -45,3 +45,40 @@ def test_unknown_model():
     r = client.post("/v1/chat/completions", headers=H,
                     json={"model": "nope", "messages": []})
     assert r.status_code == 400
+
+def test_auto_routing():
+    assert main.route_auto([{"role": "user", "content": "你好"}]) == "cheap"
+    assert main.route_auto([{"role": "user", "content": "帮我分析这个架构方案为什么报错"}]) in ("fast", "smart")
+
+def test_slim_and_cap():
+    msgs = [{"role": "system", "content": "s"}] + [
+        {"role": "user", "content": "x" * 5000} for _ in range(5)]
+    kept = main.slim_context(msgs)
+    assert kept[0]["role"] == "system" and len(kept) < len(msgs)
+    assert main.cap_output({})["max_tokens"] == main.MAX_OUTPUT_TOKENS
+    assert main.cap_output({"max_tokens": 99999})["max_tokens"] == main.MAX_OUTPUT_TOKENS
+
+def test_semantic_cache(monkeypatch):
+    calls = []
+    def counting(route, payload):
+        calls.append(1)
+        return fake_ok(route, payload)
+    monkeypatch.setattr(main, "call_upstream", counting)
+    q = {"model": "cheap", "messages": [{"role": "user", "content": "怎么重置路由器设置"}]}
+    assert client.post("/v1/chat/completions", headers=H, json=q).status_code == 200
+    r2 = client.post("/v1/chat/completions", headers=H, json=q)
+    assert r2.headers["x-provider"] == "semantic-cache" and len(calls) == 1
+
+def test_cached_token_cost():
+    route = {"in_price": 1.0, "out_price": 4.0, "cache_in_price": 0.1}
+    usage = {"prompt_tokens": 1000, "completion_tokens": 0,
+             "prompt_cache_hit_tokens": 900}
+    assert main.cost_of(route, usage) == round((100 * 1.0 + 900 * 0.1) / 1_000_000, 6)
+
+def test_batch(monkeypatch):
+    monkeypatch.setattr(main, "call_upstream", lambda r, p: fake_ok(r, p))
+    r = client.post("/v1/batch", headers=H, json={"requests": [
+        {"model": "cheap", "messages": [{"role": "user", "content": "批量问题一"}]}]})
+    assert r.status_code == 200
+    job = client.get(f"/v1/batch/{r.json()['job_id']}", headers=H).json()
+    assert job["total"] == 1

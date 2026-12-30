@@ -1,34 +1,43 @@
-"""多模型 AI 网关 MVP（第1月）。
+"""多模型 AI 网关。
 
-统一 OpenAI 兼容入口 + 逻辑模型路由/降级 + Token 计量落库（SQLite 起步，
-第2月治理阶段再迁 PostgreSQL/Redis，见架构草案 v0.2 分期）。
+统一 OpenAI 兼容入口 + 逻辑模型路由/降级 + Token 计量落库（SQLite）。
+降本层（见 README「降本设计」）：
+1. 分级路由：model=auto 时按复杂度自动选 cheap/fast/smart
+2. 提示词缓存计量：解析上游 cached_tokens，命中部分按缓存价计费
+3. 语义缓存：相似问题直接返回历史答案，不调模型（敏感问题不缓存）
+4. 上下文瘦身：超长历史自动裁剪最旧的非系统消息
+5. 输出控制：默认封顶 max_tokens
+6. 批量接口：/v1/batch 异步攒批处理非实时任务
 上游 Key 只从环境变量读，绝不进代码仓库。
 """
-import os, sqlite3, time, uuid, json
+import asyncio, difflib, hashlib, os, re, sqlite3, time, uuid, json
 from contextlib import closing
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 DB_PATH = os.getenv("GATEWAY_DB", "/data/gateway.db")
 GATEWAY_KEYS = {k.strip() for k in os.getenv("GATEWAY_API_KEYS", "").split(",") if k.strip()}
+MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))   # 上下文瘦身预算（字符）
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "800"))     # 输出封顶
+CACHE_TTL = int(os.getenv("SEMANTIC_CACHE_TTL", "86400"))          # 语义缓存秒数
+CACHE_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.92"))
 
-# 逻辑模型 -> 有序候选（主 -> 降级）。上游只要 OpenAI 兼容即可：
-# 一条是 DeepSeek 官方 API，另一条是任意 OpenAI 兼容上游（地址/模型/Key 全走环境变量）。
-# 换官方供应商只需改环境变量，不改代码。价格单位：元 / 百万 Token，按你的上游价目改。
+# 逻辑模型 -> 有序候选（主 -> 降级）。上游只要 OpenAI 兼容即可。
+# 价格单位：元 / 百万 Token；cache_in_price 是提示词缓存命中价。
 DEEPSEEK = {"provider": "deepseek", "model": os.getenv("MODEL_FAST", "deepseek-chat"),
             "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
-            "key_env": "DEEPSEEK_API_KEY", "in_price": 1.0, "out_price": 4.0}
+            "key_env": "DEEPSEEK_API_KEY", "in_price": 1.0, "out_price": 4.0,
+            "cache_in_price": 0.1}
 UPSTREAM = {"provider": "upstream", "model": os.getenv("MODEL_UPSTREAM", "your-model-name"),
             "base_url": os.getenv("UPSTREAM_BASE_URL", "https://example.com/v1"),
-            "key_env": "UPSTREAM_API_KEY", "in_price": 1.0, "out_price": 4.0}
-ROUTES = {
-    "cheap": [UPSTREAM, DEEPSEEK],
-    "fast": [DEEPSEEK, UPSTREAM],
-    "smart": [UPSTREAM, DEEPSEEK],
-}
+            "key_env": "UPSTREAM_API_KEY", "in_price": 1.0, "out_price": 4.0,
+            "cache_in_price": 0.1}
+ROUTES = {"cheap": [UPSTREAM, DEEPSEEK], "fast": [DEEPSEEK, UPSTREAM],
+          "smart": [UPSTREAM, DEEPSEEK]}
 
-app = FastAPI(title="AI Gateway MVP")
+app = FastAPI(title="AI Gateway")
+_batch_jobs = {}
 
 def db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
@@ -37,6 +46,8 @@ def db():
         trace_id TEXT, logical_model TEXT, real_model TEXT, provider TEXT,
         prompt_tokens INTEGER, completion_tokens INTEGER, cost REAL,
         latency_ms INTEGER, status TEXT, error TEXT, created_at REAL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS semantic_cache(
+        cache_key TEXT, question TEXT, answer TEXT, logical_model TEXT, created_at REAL)""")
     return conn
 
 def log_call(**kw):
@@ -48,17 +59,84 @@ def log_call(**kw):
                    kw.get("error"), time.time()))
         c.commit()
 
-def auth(authorization: str | None):
+def auth(authorization):
     if not GATEWAY_KEYS:
         raise HTTPException(503, "GATEWAY_API_KEYS not configured")
     token = (authorization or "").removeprefix("Bearer ").strip()
     if token not in GATEWAY_KEYS:
         raise HTTPException(401, "invalid gateway key")
 
+# ---------- 降本 1：分级路由 ----------
+COMPLEX_HINTS = ("代码", "报错", "架构", "方案", "分析", "证明", "算法", "为什么",
+                 "对比", "设计", "优化", "排查", "code", "bug", "error")
+def route_auto(messages):
+    text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+    if len(text) > 800 or sum(h in text for h in COMPLEX_HINTS) >= 2:
+        return "smart"
+    if len(text) > 200 or any(h in text for h in COMPLEX_HINTS):
+        return "fast"
+    return "cheap"
+
+# ---------- 降本 4：上下文瘦身 ----------
+def slim_context(messages):
+    """超预算时从最旧的非系统消息开始裁，系统提示词永远保留（也利于提示词缓存）。"""
+    total = sum(len(str(m.get("content", ""))) for m in messages)
+    if total <= MAX_CONTEXT_CHARS:
+        return messages
+    kept, budget = [], MAX_CONTEXT_CHARS
+    for m in reversed(messages):  # 从最新往回留
+        size = len(str(m.get("content", "")))
+        if m.get("role") == "system" or size <= budget:
+            kept.append(m)
+            budget -= size
+    return list(reversed(kept))
+
+# ---------- 降本 5：输出控制 ----------
+def cap_output(payload):
+    payload["max_tokens"] = min(int(payload.get("max_tokens") or MAX_OUTPUT_TOKENS),
+                                 MAX_OUTPUT_TOKENS)
+    return payload
+
+# ---------- 降本 3：语义缓存 ----------
+SENSITIVE = re.compile(r"(退款|赔偿|密码|验证码|订单|金额|余额|价格|多少钱|\d{6,})")
+def _norm(text):
+    return re.sub(r"[\s，。？！,.?!、；;：:]", "", text.lower())
+def cache_lookup(logical, question):
+    if SENSITIVE.search(question):
+        return None
+    q = _norm(question)
+    with closing(db()) as c:
+        rows = c.execute("SELECT question, answer FROM semantic_cache "
+                         "WHERE logical_model=? AND created_at>?",
+                         (logical, time.time() - CACHE_TTL)).fetchall()
+    best, best_ratio = None, 0.0
+    for saved_q, answer in rows:
+        ratio = difflib.SequenceMatcher(None, q, _norm(saved_q)).ratio()
+        if ratio > best_ratio:
+            best, best_ratio = answer, ratio
+    return best if best_ratio >= CACHE_THRESHOLD else None
+
+def cache_store(logical, question, answer):
+    if SENSITIVE.search(question) or not answer:
+        return
+    key = hashlib.sha256((logical + _norm(question)).encode()).hexdigest()
+    with closing(db()) as c:
+        c.execute("INSERT INTO semantic_cache VALUES (?,?,?,?,?)",
+                  (key, question, answer, logical, time.time()))
+        c.commit()
+
+# ---------- 降本 2：提示词缓存计量 ----------
+def cached_tokens_of(usage):
+    details = usage.get("prompt_tokens_details") or {}
+    return int(details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+
 def cost_of(route, usage):
     if not usage:
         return None
-    return round((usage.get("prompt_tokens", 0) * route["in_price"]
+    prompt = usage.get("prompt_tokens", 0)
+    cached = min(cached_tokens_of(usage), prompt)
+    return round(((prompt - cached) * route["in_price"]
+                  + cached * route.get("cache_in_price", route["in_price"])
                   + usage.get("completion_tokens", 0) * route["out_price"]) / 1_000_000, 6)
 
 async def call_upstream(route, payload):
@@ -75,28 +153,32 @@ async def call_upstream(route, payload):
     except Exception:
         return r.status_code, {"error": r.text[:500]}
 
-@app.get("/healthz")
-def healthz():
-    return {"ok": True, "logical_models": list(ROUTES)}
-
-@app.get("/v1/models")
-def models(authorization: str | None = Header(None)):
-    auth(authorization)
-    return {"object": "list",
-            "data": [{"id": k, "object": "model", "owned_by": "gateway"} for k in ROUTES]}
-
-@app.post("/v1/chat/completions")
-async def chat(req: Request, authorization: str | None = Header(None)):
-    auth(authorization)
-    payload = await req.json()
+async def run_chat(payload):
+    """核心链路：路由 -> 瘦身 -> 封顶 -> 语义缓存 -> 降级调用 -> 计量。"""
+    messages = payload.get("messages") or []
     logical = payload.get("model", "fast")
+    if logical == "auto":
+        logical = route_auto(messages)
     if logical not in ROUTES:
-        raise HTTPException(400, f"unknown logical model: {logical} (use cheap/fast/smart)")
+        raise HTTPException(400, f"unknown logical model: {logical} (use cheap/fast/smart/auto)")
     if payload.get("stream"):
-        raise HTTPException(501, "streaming lands in month-1 step 2; use stream=false for MVP")
+        raise HTTPException(501, "streaming not implemented yet; use stream=false")
+    payload = cap_output({**payload, "messages": slim_context(messages)})
+    question = next((str(m.get("content", "")) for m in reversed(messages)
+                     if m.get("role") == "user"), "")
     trace_id = uuid.uuid4().hex[:16]
+    hit = cache_lookup(logical, question)
+    if hit is not None:
+        log_call(trace_id=trace_id, logical_model=logical, provider="semantic-cache",
+                 prompt_tokens=0, completion_tokens=0, cost=0.0, latency_ms=0, status="ok")
+        body = {"id": trace_id, "object": "chat.completion", "model": logical,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": hit},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+        return body, {"X-Trace-Id": trace_id, "X-Provider": "semantic-cache",
+                      "X-Routed-Model": logical}
     last = None
-    for route in ROUTES[logical]:  # 降级链：超时/429/5xx/未配Key 时切下一家
+    for route in ROUTES[logical]:
         t0 = time.time()
         try:
             status, body = await call_upstream(route, payload)
@@ -109,17 +191,67 @@ async def chat(req: Request, authorization: str | None = Header(None)):
                      provider=route["provider"], prompt_tokens=usage.get("prompt_tokens"),
                      completion_tokens=usage.get("completion_tokens"),
                      cost=cost_of(route, usage), latency_ms=latency, status="ok")
+            answer = (((body.get("choices") or [{}])[0].get("message") or {})
+                      .get("content", ""))
+            cache_store(logical, question, answer)
             body["model"] = logical
-            return JSONResponse(body, headers={"X-Trace-Id": trace_id,
-                                               "X-Provider": route["provider"]})
+            return body, {"X-Trace-Id": trace_id, "X-Provider": route["provider"],
+                          "X-Routed-Model": logical,
+                          "X-Cached-Tokens": str(cached_tokens_of(usage))}
         log_call(trace_id=trace_id, logical_model=logical, real_model=route["model"],
                  provider=route["provider"], latency_ms=latency, status="error",
                  error=json.dumps(body)[:300])
         last = (status, body)
         if status not in (429, 500, 502, 503, 504):
-            break  # 参数类错误不降级，避免掩盖问题
-    return JSONResponse({"error": "all providers failed", "last": last[1] if last else None},
-                        status_code=502, headers={"X-Trace-Id": trace_id})
+            break
+    raise HTTPException(502, f"all providers failed: {last[1] if last else None}")
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "logical_models": list(ROUTES) + ["auto"]}
+
+@app.get("/v1/models")
+def models(authorization: str | None = Header(None)):
+    auth(authorization)
+    return {"object": "list",
+            "data": [{"id": k, "object": "model", "owned_by": "gateway"}
+                     for k in list(ROUTES) + ["auto"]]}
+
+@app.post("/v1/chat/completions")
+async def chat(req: Request, authorization: str | None = Header(None)):
+    auth(authorization)
+    body, headers = await run_chat(await req.json())
+    return JSONResponse(body, headers=headers)
+
+# ---------- 降本 6：批量接口（非实时任务攒批） ----------
+@app.post("/v1/batch")
+async def batch_submit(req: Request, authorization: str | None = Header(None)):
+    auth(authorization)
+    payload = await req.json()
+    requests = payload.get("requests") or []
+    if not requests:
+        raise HTTPException(400, "requests is empty")
+    job_id = uuid.uuid4().hex[:16]
+    _batch_jobs[job_id] = {"status": "running", "total": len(requests), "results": []}
+    async def worker():
+        for item in requests:
+            try:
+                body, headers = await run_chat(item)
+                _batch_jobs[job_id]["results"].append(
+                    {"ok": True, "provider": headers.get("X-Provider"), "body": body})
+            except Exception as e:
+                _batch_jobs[job_id]["results"].append({"ok": False, "error": str(e)})
+        _batch_jobs[job_id]["status"] = "done"
+    asyncio.create_task(worker())
+    return {"job_id": job_id, "total": len(requests)}
+
+@app.get("/v1/batch/{job_id}")
+def batch_status(job_id: str, authorization: str | None = Header(None)):
+    auth(authorization)
+    job = _batch_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    return job
 
 @app.get("/v1/usage")
 def usage(authorization: str | None = Header(None)):
