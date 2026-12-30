@@ -82,3 +82,18 @@ def test_batch(monkeypatch):
     assert r.status_code == 200
     job = client.get(f"/v1/batch/{r.json()['job_id']}", headers=H).json()
     assert job["total"] == 1
+
+def test_streaming_and_fallback(monkeypatch):
+    async def fake_stream(route, payload):
+        if route["provider"] == "upstream":
+            raise main.UpstreamError(503, {"error": "down"})
+        yield {"choices": [{"delta": {"content": "你"}}]}
+        yield {"choices": [{"delta": {"content": "好"}, "finish_reason": "stop"}],
+               "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    monkeypatch.setattr(main, "stream_upstream", fake_stream)
+    r = client.post("/v1/chat/completions", headers=H, json={
+        "model": "cheap", "stream": True,
+        "messages": [{"role": "user", "content": "流式测试问题"}]})
+    assert r.status_code == 200
+    assert r.headers["x-provider"] == "deepseek"  # 首Token前降级
+    assert "你" in r.text and "[DONE]" in r.text

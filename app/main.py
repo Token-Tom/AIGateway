@@ -14,7 +14,7 @@ import asyncio, difflib, hashlib, os, re, sqlite3, time, uuid, json
 from contextlib import closing
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 DB_PATH = os.getenv("GATEWAY_DB", "/data/gateway.db")
 GATEWAY_KEYS = {k.strip() for k in os.getenv("GATEWAY_API_KEYS", "").split(",") if k.strip()}
@@ -162,7 +162,7 @@ async def run_chat(payload):
     if logical not in ROUTES:
         raise HTTPException(400, f"unknown logical model: {logical} (use cheap/fast/smart/auto)")
     if payload.get("stream"):
-        raise HTTPException(501, "streaming not implemented yet; use stream=false")
+        raise HTTPException(400, "use run_chat_stream for stream=true")
     payload = cap_output({**payload, "messages": slim_context(messages)})
     question = next((str(m.get("content", "")) for m in reversed(messages)
                      if m.get("role") == "user"), "")
@@ -206,6 +206,101 @@ async def run_chat(payload):
             break
     raise HTTPException(502, f"all providers failed: {last[1] if last else None}")
 
+# ---------- 流式响应（SSE 透传，首 Token 前可降级） ----------
+class UpstreamError(Exception):
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+
+async def stream_upstream(route, payload):
+    """逐块 yield 上游 SSE 的 JSON dict；首块前失败抛 UpstreamError 触发降级。"""
+    key = os.getenv(route["key_env"], "")
+    if not key:
+        raise UpstreamError(503, {"error": f"{route['key_env']} not configured"})
+    body = {**payload, "model": route["model"], "stream": True,
+             "stream_options": {"include_usage": True}}
+    async with httpx.AsyncClient(timeout=120) as client:
+        async with client.stream("POST", f"{route['base_url']}/chat/completions",
+                                 headers={"Authorization": f"Bearer {key}"},
+                                 json=body) as r:
+            if r.status_code != 200:
+                raise UpstreamError(r.status_code, {"error": (await r.aread())[:300].decode(errors="ignore")})
+            async for line in r.aiter_lines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data and data != "[DONE]":
+                        yield json.loads(data)
+
+async def prepare_stream(payload):
+    """返回 (headers, async_generator_of_sse_lines)。先探首块，失败在此降级。"""
+    messages = payload.get("messages") or []
+    logical = payload.get("model", "fast")
+    if logical == "auto":
+        logical = route_auto(messages)
+    if logical not in ROUTES:
+        raise HTTPException(400, f"unknown logical model: {logical} (use cheap/fast/smart/auto)")
+    payload = cap_output({**payload, "messages": slim_context(messages)})
+    question = next((str(m.get("content", "")) for m in reversed(messages)
+                     if m.get("role") == "user"), "")
+    trace_id = uuid.uuid4().hex[:16]
+    hit = cache_lookup(logical, question)
+    if hit is not None:
+        async def cached_gen():
+            chunk = {"id": trace_id, "object": "chat.completion.chunk", "model": logical,
+                     "choices": [{"index": 0, "delta": {"content": hit},
+                                  "finish_reason": "stop"}]}
+            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+        log_call(trace_id=trace_id, logical_model=logical, provider="semantic-cache",
+                 prompt_tokens=0, completion_tokens=0, cost=0.0, latency_ms=0, status="ok")
+        return {"X-Trace-Id": trace_id, "X-Provider": "semantic-cache",
+                "X-Routed-Model": logical}, cached_gen()
+    last = None
+    for route in ROUTES[logical]:
+        gen = stream_upstream(route, payload)
+        try:
+            first = await gen.__anext__()  # 首 Token 前失败 -> 降级下一家
+        except StopAsyncIteration:
+            last = (502, {"error": "empty stream"})
+            continue
+        except UpstreamError as e:
+            log_call(trace_id=trace_id, logical_model=logical, real_model=route["model"],
+                     provider=route["provider"], status="error",
+                     error=json.dumps(e.body)[:300])
+            last = (e.status, e.body)
+            if e.status not in (429, 500, 502, 503, 504):
+                break
+            continue
+        async def relay(gen=gen, first=first, route=route):
+            # 首 Token 已出，不再降级；中途断流就报错收尾，避免拼接两家输出
+            content, usage, t0 = [], {}, time.time()
+            try:
+                for chunk in [first]:
+                    yield _sse(chunk, logical, content, usage)
+                async for chunk in gen:
+                    yield _sse(chunk, logical, content, usage)
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield "data: [DONE]\n\n"
+            log_call(trace_id=trace_id, logical_model=logical, real_model=route["model"],
+                     provider=route["provider"], prompt_tokens=usage.get("prompt_tokens"),
+                     completion_tokens=usage.get("completion_tokens"),
+                     cost=cost_of(route, usage),
+                     latency_ms=int((time.time() - t0) * 1000), status="ok")
+            cache_store(logical, question, "".join(content))
+        return {"X-Trace-Id": trace_id, "X-Provider": route["provider"],
+                "X-Routed-Model": logical}, relay()
+    raise HTTPException(502, f"all providers failed: {last[1] if last else None}")
+
+def _sse(chunk, logical, content, usage):
+    chunk["model"] = logical
+    if chunk.get("usage"):
+        usage.update(chunk["usage"])
+    for choice in chunk.get("choices") or []:
+        piece = (choice.get("delta") or {}).get("content") or ""
+        if piece:
+            content.append(piece)
+    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "logical_models": list(ROUTES) + ["auto"]}
@@ -220,7 +315,11 @@ def models(authorization: str | None = Header(None)):
 @app.post("/v1/chat/completions")
 async def chat(req: Request, authorization: str | None = Header(None)):
     auth(authorization)
-    body, headers = await run_chat(await req.json())
+    payload = await req.json()
+    if payload.get("stream"):
+        headers, gen = await prepare_stream(payload)
+        return StreamingResponse(gen, media_type="text/event-stream", headers=headers)
+    body, headers = await run_chat(payload)
     return JSONResponse(body, headers=headers)
 
 # ---------- 降本 6：批量接口（非实时任务攒批） ----------

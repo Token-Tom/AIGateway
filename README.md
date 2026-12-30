@@ -45,8 +45,11 @@ curl http://127.0.0.1:8000/v1/usage -H "Authorization: Bearer <你的网关Key>"
 - 端口默认只绑 `127.0.0.1`，远程访问请走 SSH 隧道或反向代理+TLS，不要直接暴露公网
 - 计量库不记录 prompt 原文
 
+## 流式响应
+`stream=true` 走 SSE 透传：首 Token 前上游失败自动降级下一家，首 Token 已出则不再切换（避免拼接两家输出），中途断流报错收尾。计量取上游最后一块的 usage，语义缓存命中时直接以流式返回。
+
 ## 路线图
-流式响应（首 Token 前可降级）、限流与配额、PostgreSQL/Redis、可观测性指标、简单管理界面。
+限流与配额、PostgreSQL/Redis、可观测性指标、简单管理界面。
 
 ## 测试
 ```bash
