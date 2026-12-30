@@ -97,3 +97,14 @@ def test_streaming_and_fallback(monkeypatch):
     assert r.status_code == 200
     assert r.headers["x-provider"] == "deepseek"  # 首Token前降级
     assert "你" in r.text and "[DONE]" in r.text
+
+def test_rate_limit_qps(monkeypatch):
+    monkeypatch.setattr(main, "RATE_QPS", 0.01)
+    monkeypatch.setattr(main, "RATE_BURST", 2)
+    main._buckets.clear()
+    monkeypatch.setattr(main, "call_upstream", lambda r, p: fake_ok(r, p))
+    q = {"model": "cheap", "messages": [{"role": "user", "content": "限流测试问题"}]}
+    codes = [client.post("/v1/chat/completions", headers=H, json=q).status_code
+             for _ in range(4)]
+    assert 429 in codes
+    main._buckets.clear()

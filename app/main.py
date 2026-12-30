@@ -22,6 +22,9 @@ MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))   # 上下文�
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "800"))     # 输出封顶
 CACHE_TTL = int(os.getenv("SEMANTIC_CACHE_TTL", "86400"))          # 语义缓存秒数
 CACHE_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.92"))
+RATE_QPS = float(os.getenv("RATE_LIMIT_QPS", "5"))        # 每Key持续请求速率
+RATE_BURST = float(os.getenv("RATE_LIMIT_BURST", "10"))   # 令牌桶容量（突发上限）
+RATE_TPM = float(os.getenv("RATE_LIMIT_TPM", "60000"))    # 每Key每分钟Token上限
 
 # 逻辑模型 -> 有序候选（主 -> 降级）。上游只要 OpenAI 兼容即可。
 # 价格单位：元 / 百万 Token；cache_in_price 是提示词缓存命中价。
@@ -65,6 +68,26 @@ def auth(authorization):
     token = (authorization or "").removeprefix("Bearer ").strip()
     if token not in GATEWAY_KEYS:
         raise HTTPException(401, "invalid gateway key")
+    return hashlib.sha256(token.encode()).hexdigest()[:12]  # Key指纹，不存明文
+
+# ---------- 限流：每Key令牌桶（QPS）+ 滑动窗口（TPM） ----------
+_buckets = {}
+def rate_check(key_id, est_tokens):
+    now = time.time()
+    bucket = _buckets.setdefault(key_id, {"tokens": RATE_BURST, "ts": now, "usage": []})
+    bucket["tokens"] = min(RATE_BURST, bucket["tokens"] + (now - bucket["ts"]) * RATE_QPS)
+    bucket["ts"] = now
+    bucket["usage"] = [(t, n) for t, n in bucket["usage"] if now - t < 60]
+    if bucket["tokens"] < 1:
+        raise HTTPException(429, "rate limit: QPS exceeded")
+    if sum(n for _, n in bucket["usage"]) + est_tokens > RATE_TPM:
+        raise HTTPException(429, "rate limit: TPM exceeded")
+    bucket["tokens"] -= 1
+    bucket["usage"].append((now, est_tokens))
+
+def estimate_tokens(messages):
+    chars = sum(len(str(m.get("content", ""))) for m in messages)
+    return max(1, int(chars / 1.5)) + MAX_OUTPUT_TOKENS  # 输入估算+输出封顶
 
 # ---------- 降本 1：分级路由 ----------
 COMPLEX_HINTS = ("代码", "报错", "架构", "方案", "分析", "证明", "算法", "为什么",
@@ -314,8 +337,9 @@ def models(authorization: str | None = Header(None)):
 
 @app.post("/v1/chat/completions")
 async def chat(req: Request, authorization: str | None = Header(None)):
-    auth(authorization)
+    key_id = auth(authorization)
     payload = await req.json()
+    rate_check(key_id, estimate_tokens(payload.get("messages") or []))
     if payload.get("stream"):
         headers, gen = await prepare_stream(payload)
         return StreamingResponse(gen, media_type="text/event-stream", headers=headers)
